@@ -1,0 +1,29 @@
+{
+  "expo": {
+    "name": "Dawat Splitter",
+    "slug": "dawat-splitter",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#5b2bd9",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.portfolioapps.dawatsplitter"
+    },
+    "android": {
+      "package": "com.portfolioapps.dawatsplitter",
+      "adaptiveIcon": {
+        "backgroundColor": "#5b2bd9",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-font",
+      "expo-sqlite"
+    ]
+  }
+}

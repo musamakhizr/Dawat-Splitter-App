@@ -1,109 +1,142 @@
+import type { Day } from '../kit/logic/calendar';
 import { formatRupees } from './money';
+import { settle, splitByWeight, type Payment } from './settle';
 
 export type Friend = { id: number; name: string };
-export type Expense = { id: number; friendId: number; amount: number; purpose: string };
-export type Payment = { from: number; to: number; amount: number };
+/** `heads`: how many people this friend pays for, for example the whole family. */
+export type Guest = { friendId: number; name: string; heads: number };
+/** `leftOut`: guests who do not share this cost. */
+export type Cost = { id: number; friendId: number; amount: number; purpose: string; leftOut: number[] };
+export type DonePayment = Payment & { id: number; paidOn: Day };
+export type Dawat = { id: number; name: string; heldOn: Day; guests: Guest[]; costs: Cost[]; payments: DonePayment[] };
 
-type Balance = { friendId: number; amount: number };
+export const MOST_HEADS = 20;
 
-/** Above this many people with an open balance, finding the fewest payments takes too long. */
-const MOST_PEOPLE_FOR_EXACT_ANSWER = 14;
-
-export function totalSpent(expenses: Pick<Expense, 'amount'>[]): number {
-  return expenses.reduce((sum, expense) => sum + expense.amount, 0);
+export function totalSpent(costs: Pick<Cost, 'amount'>[]): number {
+  return costs.reduce((sum, cost) => sum + cost.amount, 0);
 }
 
-/** Whole rupees for `people` persons. They add up to `total`, and no two differ by more than Rs 1. */
-export function fairShares(total: number, people: number): number[] {
-  const base = Math.floor(total / people);
-  const extra = total % people;
-  return Array.from({ length: people }, (_, index) => base + (index < extra ? 1 : 0));
+export function headsOf(guests: Pick<Guest, 'heads'>[]): number {
+  return guests.reduce((sum, guest) => sum + guest.heads, 0);
 }
 
-/** What each friend paid minus their share. Above zero: gets money back. They always add up to zero. */
-function balancesOf(friends: Friend[], expenses: Expense[]): Balance[] {
-  const shares = fairShares(totalSpent(expenses), friends.length);
-  return friends.map((friend, index) => ({
-    friendId: friend.id,
-    amount: totalSpent(expenses.filter((expense) => expense.friendId === friend.id)) - shares[index]!,
-  }));
+export function nameOf(dawat: Dawat, friendId: number): string {
+  return dawat.guests.find((guest) => guest.friendId === friendId)?.name ?? '';
 }
+
+/** Who shares a cost. If nobody is left, everybody does: money never disappears. */
+export function sharersOf(dawat: Dawat, cost: Pick<Cost, 'leftOut'>): Guest[] {
+  const sharers = dawat.guests.filter((guest) => !cost.leftOut.includes(guest.friendId));
+  return sharers.length ? sharers : dawat.guests;
+}
+
+export type Person = Guest & {
+  paid: number;
+  /** What this guest has to carry in the end. */
+  share: number;
+  /** Above zero: still gets money. Below zero: still has to pay. */
+  open: number;
+};
 
 /**
- * Splits people into as many groups as possible whose balances add up to zero.
- * A group of n people can settle with n - 1 payments, so more groups means fewer payments.
- *
- * Every set of people is a number with one bit for each person. `most[set]` is the best count of
- * zero groups when people leave the set one at a time.
+ * One row for each guest. The exact shares of all costs are added first and rounded once at the end,
+ * so nobody is off by a rupee or more, however many costs there are.
  */
-function splitIntoZeroGroups(open: Balance[]): Balance[][] {
-  const everyone = (1 << open.length) - 1;
-  const sum = new Array<number>(everyone + 1).fill(0);
-  const most = new Array<number>(everyone + 1).fill(0);
-  const lastToLeave = new Array<number>(everyone + 1).fill(0);
-
-  for (let set = 1; set <= everyone; set++) {
-    let best = -1;
-    for (let person = 0; person < open.length; person++) {
-      if (!(set & (1 << person))) continue;
-      const without = set & ~(1 << person);
-      sum[set] = sum[without]! + open[person]!.amount;
-      if (most[without]! > best) {
-        best = most[without]!;
-        lastToLeave[set] = person;
-      }
-    }
-    most[set] = best + (sum[set] === 0 ? 1 : 0);
-  }
-
-  // Walk back from everyone. Each time the rest adds up to zero, a group is complete.
-  const groups: Balance[][] = [];
-  let group: Balance[] = [];
-  for (let set = everyone; set !== 0; ) {
-    const person = lastToLeave[set]!;
-    group.push(open[person]!);
-    set &= ~(1 << person);
-    if (sum[set] === 0) {
-      groups.push(group);
-      group = [];
-    }
-  }
-  return groups;
+export function peopleOf(dawat: Dawat): Person[] {
+  const exact = dawat.guests.map((guest) =>
+    dawat.costs.reduce((sum, cost) => {
+      const sharers = sharersOf(dawat, cost);
+      return sharers.includes(guest) ? sum + (cost.amount * guest.heads) / headsOf(sharers) : sum;
+    }, 0),
+  );
+  const shares = splitByWeight(totalSpent(dawat.costs), exact);
+  return dawat.guests.map((guest, index) => {
+    const paid = totalSpent(dawat.costs.filter((cost) => cost.friendId === guest.friendId));
+    const sent = totalSpent(dawat.payments.filter((payment) => payment.from === guest.friendId));
+    const received = totalSpent(dawat.payments.filter((payment) => payment.to === guest.friendId));
+    return { ...guest, paid, share: shares[index]!, open: paid + sent - received - shares[index]! };
+  });
 }
 
-/** The person who owes most pays the person who is owed most, until everyone is even. */
-function settleGroup(group: Balance[]): Payment[] {
-  const open = group.map((balance) => ({ ...balance }));
-  const payments: Payment[] = [];
-  for (;;) {
-    open.sort((a, b) => a.amount - b.amount);
-    const debtor = open[0]!;
-    const receiver = open[open.length - 1]!;
-    const amount = Math.min(-debtor.amount, receiver.amount);
-    if (amount <= 0) return payments;
-    debtor.amount += amount;
-    receiver.amount -= amount;
-    payments.push({ from: debtor.friendId, to: receiver.friendId, amount });
-  }
+/** What still has to be paid, with as few payments as possible. */
+export function openPayments(dawat: Dawat): Payment[] {
+  return settle(peopleOf(dawat).map(({ friendId, open }) => ({ personId: friendId, amount: open })));
 }
 
-/** Who pays whom, with as few payments as possible. The largest payment comes first. */
-export function settle(friends: Friend[], expenses: Expense[]): Payment[] {
-  if (friends.length === 0) return [];
-  const open = balancesOf(friends, expenses).filter((balance) => balance.amount !== 0);
-  if (open.length === 0) return [];
-  const groups = open.length <= MOST_PEOPLE_FOR_EXACT_ANSWER ? splitIntoZeroGroups(open) : [open];
-  return groups.flatMap(settleGroup).sort((a, b) => b.amount - a.amount);
+/** The same for each head, or null when some do not share everything. */
+export function perHead(dawat: Dawat): number | null {
+  const heads = headsOf(dawat.guests);
+  return heads > 0 && dawat.costs.every((cost) => cost.leftOut.length === 0) ? totalSpent(dawat.costs) / heads : null;
+}
+
+export type State = 'new' | 'open' | 'even';
+
+export function stateOf(dawat: Dawat): State {
+  if (dawat.costs.length === 0) return 'new';
+  return openPayments(dawat).length ? 'open' : 'even';
+}
+
+/** Dawats with open payments first, then the latest day. */
+export function sortDawats(dawats: Dawat[]): Dawat[] {
+  const isOpen = (dawat: Dawat) => (stateOf(dawat) === 'even' ? 1 : 0);
+  return [...dawats].sort((a, b) => isOpen(a) - isOpen(b) || b.heldOn.localeCompare(a.heldOn) || b.id - a.id);
+}
+
+/** Finds a dawat by its name, a guest or a cost. */
+export function findDawats(dawats: Dawat[], search: string): Dawat[] {
+  const words = search.trim().toLowerCase();
+  return dawats.filter(({ name, guests, costs }) => [name, ...guests.map((guest) => guest.name), ...costs.map((cost) => cost.purpose)].some((text) => text.toLowerCase().includes(words)));
+}
+
+/** Money or a payment hangs on this guest, so they cannot leave the dawat. */
+export function isInvolved(dawat: Dawat, friendId: number): boolean {
+  return dawat.costs.some((cost) => cost.friendId === friendId) || dawat.payments.some(({ from, to }) => from === friendId || to === friendId);
+}
+
+export type FriendSummary = { friend: Friend; dawats: { dawat: Dawat; person: Person }[]; open: number };
+
+/** What each friend still gets or owes in all dawats together. The largest open sum and the latest dawat come first. */
+export function friendSummaries(friends: Friend[], dawats: Dawat[]): FriendSummary[] {
+  const all = [...dawats].sort((a, b) => b.heldOn.localeCompare(a.heldOn)).map((dawat) => ({ dawat, people: peopleOf(dawat) }));
+  return friends
+    .map((friend) => {
+      const own = all.flatMap(({ dawat, people }) => {
+        const person = people.find(({ friendId }) => friendId === friend.id);
+        return person ? [{ dawat, person }] : [];
+      });
+      return { friend, dawats: own, open: own.reduce((sum, { person }) => sum + person.open, 0) };
+    })
+    .sort((a, b) => Math.abs(b.open) - Math.abs(a.open) || a.friend.name.localeCompare(b.friend.name));
+}
+
+export type DawatDraft = { name: string; heldOn: Day; guests: Omit<Guest, 'friendId'>[] };
+
+export function dawatProblem(draft: DawatDraft): { field: 'name' | 'guests'; text: string } | null {
+  if (!draft.name) return { field: 'name', text: 'Please write a name for the dawat.' };
+  if (draft.guests.length < 2) return { field: 'guests', text: 'Please choose at least two people.' };
+  return null;
+}
+
+export function costProblem(cost: Omit<Cost, 'id'>, guests: Guest[]): { field: 'amount' | 'purpose' | 'sharers'; text: string } | null {
+  if (!cost.purpose) return { field: 'purpose', text: 'Please write what it was for.' };
+  if (!(cost.amount > 0)) return { field: 'amount', text: 'Please write an amount.' };
+  if (guests.every((guest) => cost.leftOut.includes(guest.friendId))) return { field: 'sharers', text: 'Somebody has to share this cost.' };
+  return null;
 }
 
 /** The result as a message for the group chat. */
-export function resultMessage(friends: Friend[], expenses: Expense[]): string {
-  const name = (id: number) => friends.find((friend) => friend.id === id)?.name ?? '';
-  const total = totalSpent(expenses);
-  const payments = settle(friends, expenses);
-  const lines = payments.map((payment) => `- ${name(payment.from)} pays ${name(payment.to)} ${formatRupees(payment.amount)}`);
+export function resultMessage(dawat: Dawat): string {
+  const total = totalSpent(dawat.costs);
+  const heads = headsOf(dawat.guests);
+  const each = perHead(dawat);
+  const lines = openPayments(dawat).map((payment) => `- ${nameOf(dawat, payment.from)} pays ${nameOf(dawat, payment.to)} ${formatRupees(payment.amount)}`);
   return [
-    `Dawat total: ${formatRupees(total)} for ${friends.length} friends, ${formatRupees(total / friends.length)} each.`,
+    `${dawat.name}: ${formatRupees(total)} for ${heads} ${heads === 1 ? 'person' : 'people'}${each === null ? '' : `, ${formatRupees(each)} each`}.`,
     ...(lines.length > 0 ? lines : ['Everyone is even.']),
   ].join('\n');
+}
+
+/** A friendly message to one person. */
+export function askMessage(dawat: Dawat, payment: Payment): string {
+  return `Salam ${nameOf(dawat, payment.from)}! For “${dawat.name}” please send ${formatRupees(payment.amount)} to ${nameOf(dawat, payment.to)}. Thank you!`;
 }
